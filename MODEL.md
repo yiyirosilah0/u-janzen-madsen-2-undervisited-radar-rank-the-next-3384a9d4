@@ -1,105 +1,87 @@
-# Model — Undervisited Radar
+# Undervisited Radar — model
 
-## What the program does
+An offline ranker that predicts which Roblox games under 25,000 total
+visits will pass 100,000 visits within the 30 days after a snapshot. It
+reads one snapshot (`{"snapshot_date", "games": [...]}`) and writes
+`{"ranked": [...]}` — at most 10 game ids, likeliest first, or an empty
+list when the week looks like a nothing-week.
 
-For each eligible game (under 25,000 total visits) it estimates the probability
-that the game reaches 100,000 visits within the 30 days after the snapshot, ranks
-the games by that probability, and lists as many of the top ones as maximises the
-expected DCG score. It outputs an empty list when the week looks like one where
-nothing breaks out.
+## Pipeline
 
-## The model, step by step
+1. **Platform drift (nothing-week call).** Total daily visits of the last
+   7 days over the 7 before them (last 3 over the 3 before for shorter
+   histories). When drift is below 1.07 the whole platform is flat or
+   falling and the program answers an empty list. On the 12 public
+   practice snapshots this separates the three nothing-weeks (drift
+   0.98–1.06) from every breakout week (drift 1.09–1.70).
+2. **Spike-cleaning.** A game's history is cut at the first day whose
+   visits exceed 3× the median of the previous 4 days — a one-day viral
+   spike that fades within days. The previous 4 days must all be
+   positive: a launch ramping up from zeroes has a tiny median and
+   would otherwise be mistaken for a spike.
+3. **Level.** Mean of the last 3 observed (cleaned) days.
+4. **Growth slope.** Log-linear regression of log daily visits on day
+   index over the positive days, shrunk by `n / (n + 3)` for short
+   histories, clamped to [-0.05, 0.30].
+5. **Forward model.** Forward visits over 30 days are modelled as
+   `level × 30 × M`, with `log M` normal:
+   - mean `-0.25 + 12 × slope`, spread 0.8, for games with more than 4
+     observed days;
+   - shifted by favorites share (`4 × (share − 0.05)`, clamped to
+     ±0.4) and by session length (`0.04 × (avg_session_min − 13)`,
+     clamped to ±0.2);
+   - minus 1.2 for games 60 days old or older (old games almost never
+     break out: in the practice data breakouts average ~20 days old,
+     the rest ~100);
+   - young games (4 or fewer observed days) keep the slope-based mean
+     but take a further −1.0 penalty and a wider spread of 1.2: a
+     launch ramping hard carries real slope signal, but four days of
+     evidence must not let it lead the list on its own.
+6. **Ranking.** Each eligible game is scored by the tail probability
+   `P(forward ≥ 100,000 − visits)`, ranked highest first (ties: higher
+   level, then lower id).
+7. **List length.** The length 0–10 that maximises expected DCG: the
+   expected numerator is the sum of each pick's probability times its
+   DCG weight `1 / log2(rank + 1)`; the denominator grows with
+   `max(list length, expected breakouts)`, so a low-probability pick
+   only earns its place when it lifts the expected score.
 
-1. **Spike cleaning.** A game's 14 daily counts are cut at the first one-day
-   spike: a day above 3× the median of the previous 4 days (when that median is
-   positive). The spike and its decay tail are dropped, because a spike fades
-   within days and says nothing about the sustainable trajectory. Pre-release
-   zeros are dropped too. What remains is the observed history since release.
+## What the data says
 
-2. **Level and growth.** The current sustainable daily level is the mean of the
-   last 3 observed days. Growth is the log-linear slope of log(daily + 1) over
-   the observed days, shrunk by `obsLen / (obsLen + 2)` for short histories and
-   clamped to [-0.05, 0.30] per day.
+On the 12 public practice snapshots, breakouts average a last-3-day
+level of ~500–1,200 daily visits (the rest ~250–330), a favorites share
+of ~0.07 (the rest ~0.05), sessions of ~17 minutes (the rest ~13–14),
+and an age of ~15–36 days (the rest ~80–120). The model is built
+around exactly those gaps: level and slope carry the forecast, age
+carries the strongest penalty, favorites and session length nudge it.
 
-3. **Forward multiplier.** The 30-day forward visits are modelled as
-   `level × 30 × M`, where `log M` is normal with mean
-   `-0.25 + 12 × slope` and spread 0.8 for established games. This is the
-   empirical relationship on the 12 public practice snapshots: the median
-   forward multiplier rises from ~0.7 for flat games to ~2.5 at slope 0.10,
-   ~4 at slope 0.15, and ~10 at slope 0.21, with a wide spread around the
-   median, so a high-slope game can still break out from a low level through
-   the tail of the distribution — which is why the program ranks by tail
-   probability, not by median projection.
+## Limits (honest)
 
-4. **Staying power.** The mean of `log M` is shifted by the favorites share
-   (`log clamp(0.6 + 8 × favorites/visits, 0.6, 1.6)`) and the session length
-   (`log clamp(0.7 + 0.02 × avg_session_min, 0.7, 1.5)`). In the practice data,
-   among growing games the breakout rate roughly triples from the lowest to the
-   highest favorites tercile, and roughly doubles from the shortest to the
-   longest session tercile. Games 60 days or older with apparent growth never
-   broke out in practice, so their mean is shifted down by 1.2.
+- The hidden snapshots are simulated by make.fun, not recorded from
+  Roblox, and the simulation's exact parameters are unknown; the model
+  is calibrated only on the 12 public practice weeks.
+- A few games are flat at the snapshot and start rising only inside
+  the 30 days after it — nothing in the snapshot shows that, and no
+  program can catch them.
+- The drift cutoff (1.07) and the shift sizes were tuned on the public
+  weeks; a hidden week near the boundary can be called wrong either
+  way, and a wrong nothing-week call costs the whole test. For the
+  record, platform drift (last 7 days over the 7 before) on the public
+  weeks is: p01 1.12, p02 1.21, p03 1.20, p04 1.21, p05 1.37, p06 1.09,
+  p07 1.30, p08 1.70, p09 1.58 (all breakout weeks), p10 0.98, p11 1.03,
+  p12 1.06 (all nothing weeks). The 1.07 line sits in the gap between
+  1.06 and 1.09 — the thinnest margin is p06 at 1.09.
+- Names, creators, ids and snapshot dates carry no signal and are
+  ignored; the program never uses them.
+- The program is deterministic and uses only the Node standard library.
 
-5. **Young games (≤ 4 observed days).** A few days of history say almost
-   nothing about a young game's latent growth: most stay flat, a few explode
-   to hundreds of thousands of visits. They get a wide, low-mean distribution
-   (`log M` mean -0.2, spread 1.3), so they rank below the best established
-   growers but can fill the back of a viral week's list. Their slope is not
-   used: with 1–4 days it is mostly launch noise.
+## Running it
 
-6. **Breakout probability.** `p = P(level × 30 × M ≥ 100,000 − visits)`, from the
-   lognormal distribution above. Games are ranked by `p`, ties broken by id so
-   the output is deterministic.
+```sh
+node main.ts            # reads /input/<id>.in, writes /output/<id>.out
+# or, with the kit's process driver:
+MAKEFUN_INPUT_DIR=<dir> MAKEFUN_OUTPUT_DIR=<dir> node main.ts
+```
 
-7. **Week kind and list size.** The platform drift — all games' daily visits,
-   second half of the window over the first half — marks the kind of week. In
-   the practice snapshots the three nothing-weeks drift at 0.98–1.06 while every
-   breakout week drifts at 1.09 or above, so below 1.07 the program outputs an
-   empty list. Otherwise it picks the list length `k` (0–10) maximising the
-   expected DCG score, using the candidates' probabilities and an expected
-   breakout count summed over candidates with `p ≥ 0.08`. An empty list is also
-   chosen when the chance that nothing breaks out beats every non-empty list.
-   Quiet weeks therefore get short, high-precision lists (2–4) and viral weeks
-   fuller ones (up to 10), because extra picks only help while their expected
-   gain outweighs the denominator they add.
-
-## Assumptions
-
-- The hidden snapshots are simulated by make.fun with the same generator as
-  the 12 public practice snapshots, so the fitted relationships (multiplier vs
-  slope, staying-power effects, week drift) carry over. The model is deliberately
-  simple and principled — a handful of fitted constants, no per-game memorised
-  data — so it generalises rather than overfitting 12 cases.
-- Names, creators, ids and snapshot dates carry no signal and are ignored.
-- A game's forward trajectory continues the growth it showed in the snapshot,
-  with noise; the lognormal spread is the model's acknowledgement that it often
-  does not.
-
-## Practice results
-
-On the 13 public examples (scored with the kit's reference checker, bar 0.4 for
-the practice snapshots and 1.0 for the brief's example) this model passes all
-13: the brief's example scores 1.00 with exactly `["g114"]`; the three
-nothing-weeks score 1.00 with empty lists; the nine breakout weeks score
-0.47–0.87. Total DCG across the 13 cases is 9.74 out of 13.
-
-## Honest limits
-
-- **Simulated data, not real Roblox.** The snapshots and outcomes are
-  make.fun's simulation. Nothing here was fitted to real Roblox traffic, and
-  the model would need re-tuning on real data before it meant anything about
-  real games.
-- **Some breakouts are unpredictable by construction.** A few games are flat at
-  the snapshot and only start rising afterwards; nothing in the data shows that.
-  In the practice set, 21 of 68 breakouts had no visible growth at all, and
-  several more were 1–4-day-old launches whose latent growth is a coin flip.
-  The model accepts missing those rather than padding the list with weak picks.
-- **The nothing-week call rests on a thin margin.** The drift gate at 1.07
-  separates the practice nothing-weeks (≤ 1.06) from the practice breakout
-  weeks (≥ 1.09) — a real signal, but the gap is small, and a hidden week
-  drifting just above or below the line will be called wrong.
-- **Young games are lottery tickets.** The model ranks them by their small but
-  real explosion chance; most of them will not break out.
-- **The forward multiplier's tail is fat.** Even the best-ranked picks are
-  usually below 50% probability, so individual picks will often be wrong; the
-  model is built to maximise the expected score across a week, not to be right
-  on any single game.
+`main.ts` runs on Node 22.18 or later as written (type stripping); the
+grader runs Node 22.23.4. Each case runs in well under the 2-second cap.

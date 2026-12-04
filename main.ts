@@ -1,211 +1,240 @@
-// Undervisited Radar: rank the eligible games most likely to pass 100,000 visits
-// within 30 days of the snapshot. See MODEL.md for the model and its limits.
+// Undervisited Radar — tail-probability breakout ranker.
 //
-// Usage (as the grader runs it): reads the single snapshot from /input/<id>.in
-// and writes {"ranked": [...]} to /output/<id>.out. The process driver's
-// stand-in mounts are honoured through MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR.
-// For local testing it also accepts explicit paths:
-// node main.ts <input.json> <output.json>.
-// Node 22, standard library only, no network, no randomness, deterministic.
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+// Reads one snapshot of Roblox games and writes a ranked shortlist of at
+// most 10 game ids: the games under 25,000 total visits it expects to pass
+// 100,000 visits within the 30 days after the snapshot, likeliest first.
+//
+// Input:  /input/<id>.in  (or $MAKEFUN_INPUT_DIR/<id>.in)
+// Output: /output/<id>.out (or $MAKEFUN_OUTPUT_DIR/<id>.out) as
+//         {"ranked": ["g123", ...]} — an empty list is a valid answer.
+//
+// The model (see MODEL.md): spike-clean each game's daily history, take the
+// level as the mean of the last 3 observed days, fit a shrunk log-linear
+// growth slope, model forward visits as level * 30 * M with log M normal,
+// and rank by the tail probability P(forward >= 100,000 - visits). The
+// list length maximises expected DCG. A week whose platform drift is below
+// 1.07 gets an empty list.
+//
+// Node 22, standard library only. Deterministic: no randomness, no clock,
+// fixed tie-breaks, so two runs on the same input are byte-identical.
 
-// --- Model constants (fitted on the 12 public practice snapshots; see MODEL.md) ---
-const JUMP_RATIO = 3; // a day above this multiple of the median of the previous 4 days is a spike: cut the series there
-const SHRINK_K = 2; // slope shrinkage for short histories: obsLen / (obsLen + SHRINK_K)
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+type Game = {
+  id: string;
+  name: string;
+  creator: string;
+  visits: number;
+  favorites: number;
+  avg_session_min: number;
+  days_since_release: number;
+  daily_visits: number[];
+};
+
+const ELIGIBLE_MAX = 25000;
+const BREAKOUT_AT = 100000;
+const MAX_PICKS = 10;
+const DRIFT_CUTOFF = 1.07;
+const FORWARD_DAYS = 30;
+const LOG_SPREAD = 0.8;
+const LOG_BASE = -0.25;
+const SLOPE_GAIN = 12;
 const SLOPE_MIN = -0.05;
 const SLOPE_MAX = 0.3;
-const MU0 = -0.25; // log-multiplier intercept for established games
-const MU_SLOPE = 12; // log-multiplier gained per unit of log-slope
-const SD = 0.8; // log-multiplier spread for established games
-const YOUNG_LEN = 4; // games with this many observed days or fewer get the lottery treatment
-const YOUNG_MU = -0.2; // log-multiplier mean for young games
-const YOUNG_SD = 1.3; // ...spread (fat tail: a few young games explode, most stay flat)
-const AGE_OLD = 60; // games this old or older with apparent growth never broke out in practice
-const AGE_OLD_SHIFT = -1.2;
-const DRIFT_EMPTY = 1.07; // platform drift below this marks a week where nothing breaks out
-const ET_FLOOR = 0.08; // only candidates with p at or above this count toward expected breakouts
-const DAYS = 30;
-const TARGET = 100000;
-const ELIGIBLE_MAX = 25000;
-const MAX_PICKS = 10;
+const OLD_AGE_DAYS = 60;
+const OLD_AGE_SHIFT = -1.2;
+const YOUNG_DAYS = 4;
+const YOUNG_PENALTY = 1.0;
+const YOUNG_SPREAD = 1.2;
 
-const mean = (a) => a.reduce((s, x) => s + x, 0) / a.length;
-const median = (a) => {
-  const s = [...a].sort((x, y) => x - y);
-  return s[Math.floor(s.length / 2)];
-};
-const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+function clamp(x: number, lo: number, hi: number): number {
+  return x < lo ? lo : x > hi ? hi : x;
+}
 
-// Log-linear slope of a series (log visits per day).
-function logSlope(arr) {
-  if (arr.length < 2) return 0;
-  const ys = arr.map((v) => Math.log(v + 1));
-  const mx = (arr.length - 1) / 2;
-  const my = mean(ys);
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+// Error function, Abramowitz & Stegun 7.1.26 (|eps| < 1.5e-7).
+function erf(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const poly =
+    t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  return sign * (1 - poly * Math.exp(-ax * ax));
+}
+
+function normalCdf(x: number): number {
+  return 0.5 * (1 + erf(x / Math.SQRT2));
+}
+
+// Cut a daily history at the first day that spikes to more than 3x the
+// median of the previous 4 days (a one-day viral spike that fades). The
+// previous 4 days must all be positive: a launch ramping up from zeroes
+// has a tiny median and would otherwise be mistaken for a spike.
+function cleanHistory(daily: number[]): number[] {
+  for (let i = 4; i < daily.length; i++) {
+    const prev = daily.slice(i - 4, i);
+    if (!prev.every((v) => v > 0)) continue;
+    const med = median(prev);
+    if (daily[i] > 3 * med) return daily.slice(0, i);
+  }
+  return daily;
+}
+
+// Log-linear slope of daily visits over the positive days of a history.
+// Short histories are shrunk toward zero; the result is clamped.
+function fitSlope(history: number[]): { slope: number; positive: number } {
+  const points: { x: number; y: number }[] = [];
+  for (let i = 0; i < history.length; i++) {
+    if (history[i] > 0) points.push({ x: i, y: Math.log(history[i]) });
+  }
+  if (points.length < 2) return { slope: 0, positive: points.length };
+  const n = points.length;
+  const meanX = points.reduce((s, p) => s + p.x, 0) / n;
+  const meanY = points.reduce((s, p) => s + p.y, 0) / n;
   let num = 0;
   let den = 0;
-  for (let i = 0; i < arr.length; i++) {
-    num += (i - mx) * (ys[i] - my);
-    den += (i - mx) * (i - mx);
+  for (const p of points) {
+    num += (p.x - meanX) * (p.y - meanY);
+    den += (p.x - meanX) * (p.x - meanX);
   }
-  return den ? num / den : 0;
+  const raw = den > 0 ? num / den : 0;
+  const shrunk = raw * (n / (n + 3));
+  return { slope: clamp(shrunk, SLOPE_MIN, SLOPE_MAX), positive: n };
 }
 
-// Observed days since release, cut at the first one-day spike (a jump over
-// JUMP_RATIO times the median of the previous 4 days, when that median is
-// positive). Pre-release zeros are dropped; a spike's decay tail is dropped
-// with it, so the level and slope describe the sustainable trajectory only.
-function observedDays(daily) {
-  let cut = daily.length;
-  for (let i = 4; i < daily.length; i++) {
-    const m = median(daily.slice(i - 4, i));
-    if (m > 0 && daily[i] > JUMP_RATIO * m) {
-      cut = i;
-      break;
-    }
-  }
-  const used = daily.slice(0, cut);
-  const first = used.findIndex((v) => v > 0);
-  return first < 0 ? [] : used.slice(first);
-}
+// Tail probability that a game breaks out within the next 30 days.
+function breakoutProbability(game: Game): number {
+  const history = cleanHistory(game.daily_visits);
+  const tail = history.slice(-3);
+  const level =
+    tail.length > 0 ? tail.reduce((s, v) => s + v, 0) / tail.length : 0;
+  if (level <= 0) return 0;
+  const need = BREAKOUT_AT - game.visits;
+  if (need <= 0) return 0;
 
-// Standard normal CDF (Abramowitz-Stegun 7.1.26). Deterministic.
-function normCdf(x) {
-  const t = 1 / (1 + 0.2316419 * Math.abs(x));
-  const d = 0.3989423 * Math.exp((-x * x) / 2);
-  const p =
-    d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
-  return x > 0 ? 1 - p : p;
-}
-
-// DCG weights: a correct pick at rank i (0-based) earns 1 / log2(i + 2).
-const WEIGHTS = Array.from({ length: MAX_PICKS }, (_, i) => 1 / Math.log2(i + 2));
-const ideal = (n) => {
-  let s = 0;
-  for (let i = 0; i < n; i++) s += WEIGHTS[i];
-  return s;
-};
-
-// Platform drift: the whole platform's daily visits, second half of the window
-// over the first half. Viral weeks drift up, normal weeks are flat, quiet weeks
-// drift down, and weeks where nothing breaks out are slower and weaker still.
-function platformDrift(games) {
-  const first = games.find((g) => Array.isArray(g.daily_visits) && g.daily_visits.length > 1);
-  const n = first ? first.daily_visits.length : 14;
-  const half = Math.floor(n / 2);
-  if (half < 1) return 1;
-  const totals = new Array(n).fill(0);
-  for (const g of games) {
-    if (!Array.isArray(g.daily_visits)) continue;
-    for (let i = 0; i < g.daily_visits.length && i < n; i++) totals[i] += g.daily_visits[i] || 0;
-  }
-  const before = mean(totals.slice(0, half));
-  if (before <= 0) return 1;
-  return mean(totals.slice(half)) / before;
-}
-
-// Breakout probability for one eligible game: P(forward visits over the next
-// 30 days >= the gap to 100,000), under a lognormal forward multiplier whose
-// mean depends on the game's sustained growth and staying power.
-function breakoutProbability(game) {
-  const daily = Array.isArray(game.daily_visits) ? game.daily_visits : [];
-  const obs = observedDays(daily);
-  if (obs.length === 0) return null;
-  const level = mean(obs.slice(-3)); // current sustainable daily visits
-  if (!(level > 0)) return null;
-  const visits = Number(game.visits) || 0;
-  const favorites = Number(game.favorites) || 0;
-  const session = Number(game.avg_session_min) || 0;
-  const age = Number(game.days_since_release) || 0;
-  const favShare = favorites / Math.max(1, visits);
-  // Staying power, noisily visible in the favorites share and session length.
-  const logStay =
-    Math.log(clamp(0.6 + 8 * favShare, 0.6, 1.6)) +
-    Math.log(clamp(0.7 + 0.02 * session, 0.7, 1.5));
-  let mu;
-  let sd;
-  if (obs.length <= YOUNG_LEN) {
-    // A few days of history say almost nothing about a young game's latent
-    // growth: most stay flat, a few explode. Wide, low-mean distribution.
-    mu = YOUNG_MU + logStay;
-    sd = YOUNG_SD;
+  const { slope, positive } = fitSlope(history);
+  const favShare = game.favorites / Math.max(1, game.visits);
+  const favShift = clamp(4 * (favShare - 0.05), -0.4, 0.4);
+  const sessionShift = clamp(0.04 * (game.avg_session_min - 13), -0.2, 0.2);
+  const ageShift = game.days_since_release >= OLD_AGE_DAYS ? OLD_AGE_SHIFT : 0;
+  let mu: number;
+  let sigma: number;
+  if (positive <= YOUNG_DAYS) {
+    // A game with only a few days of history is wide open: its slope is
+    // real signal (a launch ramping hard), but the mean is pulled down
+    // and the spread widened, so it can surface in the list without
+    // ever leading it on four days of evidence alone.
+    mu = LOG_BASE + SLOPE_GAIN * slope + favShift + sessionShift + ageShift - YOUNG_PENALTY;
+    sigma = YOUNG_SPREAD;
   } else {
-    let slope = logSlope(obs);
-    slope *= obs.length / (obs.length + SHRINK_K); // shrink short histories
-    slope = clamp(slope, SLOPE_MIN, SLOPE_MAX);
-    mu = MU0 + MU_SLOPE * slope + logStay;
-    if (age >= AGE_OLD) mu += AGE_OLD_SHIFT;
-    sd = SD;
+    mu = LOG_BASE + SLOPE_GAIN * slope + favShift + sessionShift + ageShift;
+    sigma = LOG_SPREAD;
   }
-  const gap = TARGET - visits;
-  const z = (Math.log(gap) - Math.log(level * DAYS) - mu) / sd;
-  return 1 - normCdf(z);
+  const base = level * FORWARD_DAYS;
+  const z = (Math.log(need / base) - mu) / sigma;
+  const p = 1 - normalCdf(z);
+  return clamp(p, 0, 1);
 }
 
-// Choose how many of the ranked candidates to list, maximising the expected
-// DCG score: a longer list only helps while the extra picks' expected gain
-// outweighs the denominator they add. An empty list is chosen when the
-// chance that nothing breaks out beats every non-empty list.
-function chooseList(cands) {
-  const expected = cands.filter((c) => c.p >= ET_FLOOR).reduce((s, c) => s + c.p, 0);
-  let pNone = 1;
-  for (const c of cands) pNone *= 1 - c.p;
+// Platform drift: total daily visits of the last 7 days over the 7 before
+// them (last 3 over the 3 before for shorter histories). A week where the
+// whole platform is flat or falling rarely produces a breakout.
+function platformDrift(games: Game[]): number {
+  const n = games.length > 0 ? games[0].daily_visits.length : 0;
+  if (n === 0) return 1;
+  const half = Math.floor(n / 2);
+  let recent = 0;
+  let prior = 0;
+  for (const g of games) {
+    const d = g.daily_visits;
+    for (let i = n - half; i < n; i++) recent += d[i] || 0;
+    for (let i = n - 2 * half; i < n - half; i++) prior += d[i] || 0;
+  }
+  if (prior <= 0) return recent > 0 ? Number.POSITIVE_INFINITY : 1;
+  return recent / prior;
+}
+
+// DCG weight of rank r (1-based): 1 / log2(r + 1).
+function dcgWeight(rank: number): number {
+  return 1 / Math.log2(rank + 1);
+}
+
+// Choose the list length (0..10) that maximises expected DCG. The expected
+// numerator is the sum of each pick's breakout probability times its DCG
+// weight; the denominator grows with max(list length, expected breakouts),
+// so a low-probability pick only earns its place when it lifts the score.
+// Sum of DCG weights for ranks 1..m.
+function dcgPrefix(m: number): number {
+  let s = 0;
+  for (let r = 1; r <= m; r++) s += dcgWeight(r);
+  return s;
+}
+
+function chooseLength(ranked: { id: string; p: number }[]): number {
+  const expectedBreakouts = ranked.reduce((s, r) => s + r.p, 0);
+  const bInt = Math.max(0, Math.round(expectedBreakouts));
   let bestK = 0;
-  let bestE = pNone;
-  for (let k = 1; k <= MAX_PICKS; k++) {
-    let gain = 0;
-    for (let i = 0; i < k && i < cands.length; i++) gain += cands[i].p * WEIGHTS[i];
-    const denom = ideal(Math.max(k, Math.min(Math.round(expected), MAX_PICKS)));
-    const e = gain / denom;
-    if (e > bestE) {
-      bestE = e;
+  let bestScore = 0;
+  let gain = 0;
+  for (let k = 1; k <= Math.min(MAX_PICKS, ranked.length); k++) {
+    gain += ranked[k - 1].p * dcgWeight(k);
+    const d = dcgPrefix(Math.max(k, bInt));
+    const score = d > 0 ? gain / d : 0;
+    if (score > bestScore + 1e-12) {
+      bestScore = score;
       bestK = k;
     }
   }
-  return cands.slice(0, bestK).map((c) => c.id);
+  return bestK;
 }
 
-function rank(games) {
-  if (platformDrift(games) < DRIFT_EMPTY) return []; // a nothing week
-  const cands = [];
-  for (const game of games) {
-    const visits = Number(game.visits);
-    if (!(visits < ELIGIBLE_MAX)) continue;
-    const p = breakoutProbability(game);
-    if (p === null || !(p > 0)) continue;
-    cands.push({ id: String(game.id), p });
+function rankGames(games: Game[]): string[] {
+  if (platformDrift(games) < DRIFT_CUTOFF) return [];
+  const scored = games
+    .filter((g) => g.visits < ELIGIBLE_MAX)
+    .map((g) => {
+      const history = cleanHistory(g.daily_visits);
+      const tail = history.slice(-3);
+      const level =
+        tail.length > 0 ? tail.reduce((s, v) => s + v, 0) / tail.length : 0;
+      return { id: g.id, p: breakoutProbability(g), level };
+    })
+    .filter((s) => s.p > 0)
+    .sort((a, b) => {
+      if (b.p !== a.p) return b.p - a.p;
+      if (b.level !== a.level) return b.level - a.level;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+  const k = chooseLength(scored);
+  return scored.slice(0, k).map((s) => s.id);
+}
+
+function main(): void {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  const files = readdirSync(inputDir)
+    .filter((f) => f.endsWith(".in"))
+    .sort();
+  if (files.length === 0) {
+    mkdirSync(outputDir, { recursive: true });
+    writeFileSync(join(outputDir, "answer.out"), `{"ranked":[]}\n`);
+    return;
   }
-  // Highest probability first; id breaks ties so the output is deterministic.
-  cands.sort((a, b) => (b.p - a.p) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return chooseList(cands);
-}
-
-function resolvePaths() {
-  // The server mounts the case at /input/<id>.in and expects /output/<id>.out.
-  // Local grading with the process driver instead hands the entry the same
-  // directories through MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, so honour
-  // those first and fall back to the real mount points.
-  const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-  if (process.argv[2]) {
-    const input = process.argv[2];
-    const output = process.argv[3] || join(outputDir, basename(input).replace(/\.in$/, '') + '.out');
-    return [input, output];
-  }
-  const files = existsSync(inputDir) ? readdirSync(inputDir).filter((f) => f.endsWith('.in')).sort() : [];
-  if (files.length === 0) throw new Error('no .in file found in ' + inputDir);
-  const id = basename(files[0]).replace(/\.in$/, '');
-  return [join(inputDir, files[0]), join(outputDir, id + '.out')];
-}
-
-function main() {
-  const [inputPath, outputPath] = resolvePaths();
-  const snap = JSON.parse(readFileSync(inputPath, 'utf8'));
-  const games = snap && Array.isArray(snap.games) ? snap.games : [];
-  const ranked = rank(games);
-  mkdirSync(dirname(outputPath), { recursive: true });
-  writeFileSync(outputPath, JSON.stringify({ ranked }) + '\n', 'utf8');
+  const inFile = files[0];
+  const snapshot = JSON.parse(readFileSync(join(inputDir, inFile), "utf-8"));
+  const games: Game[] = snapshot.games || [];
+  const ranked = rankGames(games);
+  const outFile = inFile.replace(/\.in$/, ".out");
+  mkdirSync(outputDir, { recursive: true });
+  writeFileSync(join(outputDir, outFile), `${JSON.stringify({ ranked })}\n`);
 }
 
 main();

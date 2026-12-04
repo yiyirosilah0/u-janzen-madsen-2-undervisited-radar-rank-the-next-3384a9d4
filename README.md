@@ -4,49 +4,36 @@
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/yiyirosilah0/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/yiyirosilah0/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-A program that reads one snapshot of Roblox game records and ranks the games
-under 25,000 total visits most likely to pass 100,000 visits within the
-following 30 days.
+An offline program that ranks the next Roblox breakout: given a snapshot
+of games under 25,000 total visits, it picks the up-to-10 games likeliest
+to pass 100,000 visits within the 30 days after the snapshot, likeliest
+first — or an empty list when the week looks like a nothing-week.
 
-## How it works
+How it works: spike-clean each game's daily history, take the level as
+the mean of the last 3 days, fit a shrunk log-linear growth slope, model
+forward visits as `level × 30 × M` with log-normal `M`, and rank by the
+tail probability of reaching 100,000. List length maximises expected
+DCG. See [MODEL.md](MODEL.md) for the full model, its parameters, and
+its honest limits.
 
-For each eligible game it estimates a breakout probability from the game's
-14 daily visit counts, distinguishing sustained growth from one-day spikes
-(spikes and their decay tails are cut out before any measurement), projecting
-30 days forward against the gap to 100,000 visits, and weighting the projection
-by staying power — the share of visits that became favorites and the average
-session length. Young games with only a few days of history are treated as
-lottery tickets: most stay flat, a few explode. The week's kind is read off the
-whole platform's drift, so a week where nothing is likely to break out gets an
-empty list. The list length (0–10) is chosen to maximise the expected DCG
-score. See [MODEL.md](MODEL.md) for the full model, its calibration, and its
-honest limits.
-
-## Running it
-
-Requires Node.js 22 (standard library only, no dependencies, no network).
+## Run
 
 ```sh
-# As the grader runs it: reads /input/<id>.in, writes /output/<id>.out
 node main.ts
-
-# Local testing with explicit paths:
-node main.ts examples/input/p01.in /tmp/p01.out
 ```
 
-Runtime is well under a second per snapshot; output is deterministic (the same
-input always produces the same bytes). The entrypoint is `main.ts` at the
-repository root; there are no dependencies to install.
+Reads `/input/<id>.in`, writes `/output/<id>.out` as
+`{"ranked": ["g123", ...]}`. With the kit's process driver, set
+`MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR` instead. Node 22,
+standard library only, deterministic.
 
-## License
+## Grade locally
 
-MIT — see [LICENSE](LICENSE).
+```sh
+node cli/makefun.mjs grade-local --kit <kit-dir> --bot . --driver process
+```
 
-## Data note
+Grades the entry on the 13 public examples (ex1 plus p01–p12) as the
+server's dev grade does. 13/13 passing is 100/100 points.
 
-The snapshots this entry is graded on are **simulated by make.fun, not real
-Roblox data**. The model was fitted on the 12 public practice snapshots in the
-competition kit and is tuned to that simulation. It should not be read as a
-claim about real Roblox games. On the 13 public examples it passes all 13
-(brief example 1.00, nothing-weeks 1.00 with empty lists, breakout weeks
-0.47–0.87 at a 0.4 bar).
+Built for the [make.fun bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
